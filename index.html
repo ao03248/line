@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#111827">
-  <title>通話</title>
+  <title>音声・ビデオ通話</title>
   <style>
     :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #111827; color: #f9fafb; }
     * { box-sizing: border-box; }
@@ -31,10 +31,10 @@
 <body>
   <main>
     <header>
-      <h1 id="title">通話</h1>
-      <p id="peer">GASアプリから開いてください</p>
+      <h1 id="title">音声・ビデオ通話</h1>
+      <p id="peer">テキスト通話に接続しています…</p>
     </header>
-    <div id="status" role="status" aria-live="polite">アプリに接続しています…</div>
+    <div id="status" role="status" aria-live="polite">通話画面を準備しています…</div>
     <div class="media" id="media" hidden>
       <video id="remote" autoplay playsinline></video>
       <video id="local" autoplay muted playsinline></video>
@@ -44,7 +44,7 @@
       <button id="primary" class="primary" type="button" disabled>接続中…</button>
       <button id="mute" type="button" hidden>マイクをミュート</button>
       <button id="camera" type="button" hidden>カメラをオフ</button>
-      <button id="secondary" class="danger" type="button" hidden>通話を終了</button>
+      <button id="secondary" class="danger" type="button" hidden>テキスト通話に戻る</button>
     </div>
     <div id="notice" role="alert"></div>
   </main>
@@ -72,6 +72,8 @@
       localCandidates: [],
       candidateTimer: 0,
       localDescriptionSent: false,
+      waitingPeer: false,
+      connected: false,
       ended: false,
       muted: false,
       cameraOff: false,
@@ -84,27 +86,21 @@
 
     function setStatus(text) {
       status.textContent = text;
-      send('status', { text: text });
-    }
-
-    function setNotice(text) {
-      notice.textContent = text || '';
     }
 
     function render() {
-      const incoming = state.call && state.call.direction === 'incoming';
-      const connected = state.peer && state.peer.connectionState === 'connected';
       if (!state.call) return;
+      const active = state.peer && state.peer.connectionState === 'connected';
       document.getElementById('title').textContent = state.call.mode === 'video' ? 'ビデオ通話' : '音声通話';
       document.getElementById('peer').textContent = state.call.peerName || '通話相手';
       media.hidden = state.call.mode !== 'video';
-      primary.hidden = !!state.stream || (incoming && state.ended);
+      primary.hidden = !!state.stream || state.waitingPeer || state.connected;
       primary.disabled = false;
-      primary.textContent = incoming ? '応答する' : '通話を開始';
-      mute.hidden = !connected;
-      camera.hidden = !connected || state.call.mode !== 'video';
+      primary.textContent = state.call.direction === 'answer' ? '応答して接続' : '音声・ビデオを開始';
+      mute.hidden = !active;
+      camera.hidden = !active || state.call.mode !== 'video';
       secondary.hidden = false;
-      secondary.textContent = state.ended ? '閉じる' : (incoming && !state.stream ? '拒否' : '通話を終了');
+      secondary.textContent = state.ended ? '閉じる' : 'テキスト通話に戻る';
     }
 
     function cleanup() {
@@ -129,17 +125,17 @@
     function finish(text, notify) {
       if (state.ended) return;
       state.ended = true;
-      if (notify) send('hangup');
+      if (notify) send('media-hangup');
       cleanup();
       setStatus(text);
       render();
     }
 
     async function acquireMedia() {
-      if (state.stream || state.ended) return;
+      if (!state.call || state.stream || state.ended) return;
       primary.disabled = true;
-      setNotice('');
-      setStatus('マイク' + (state.call.mode === 'video' ? 'とカメラ' : '') + 'を準備しています…');
+      notice.textContent = '';
+      setStatus(state.call.mode === 'video' ? 'マイクとカメラを準備しています…' : 'マイクを準備しています…');
       try {
         state.stream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -150,13 +146,15 @@
           localVideo.play().catch(() => {});
         }
         render();
-        if (state.call.direction === 'incoming') {
-          setStatus('応答しました。相手と接続しています…');
-          send('media-ready', { action: 'accept' });
+        if (state.call.direction === 'request') {
+          state.waitingPeer = true;
+          setStatus('相手の応答を待っています…');
+          send('upgrade-request', { mode: state.call.mode });
         } else {
-          setStatus('マイクの準備ができました。相手を呼び出しています…');
-          send('media-ready', { action: 'invite' });
+          setStatus('相手と接続しています…');
+          send('upgrade-accepted', { mode: state.call.mode });
         }
+        render();
       } catch (error) {
         primary.disabled = false;
         const detail = error && error.name ? error.name : 'MediaError';
@@ -165,22 +163,15 @@
           : error && error.name === 'NotFoundError'
             ? 'マイクまたはカメラが見つかりません。'
             : '通話機器を利用できません。' + (error && error.message ? '\n' + error.message : '');
-        setNotice(text + '\n診断: ' + detail + ' / secure=' + window.isSecureContext + ' / policy='
-          + policyStatus('microphone'));
+        notice.textContent = text + '\n診断: ' + detail + ' / secure=' + window.isSecureContext;
         setStatus('通話機器を準備できませんでした');
-        send('media-error', { name: detail, message: error && error.message ? String(error.message).slice(0, 180) : '' });
+        send('media-error', { name: detail, mode: state.call.mode });
       }
-    }
-
-    function policyStatus(feature) {
-      const policy = document.permissionsPolicy || document.featurePolicy;
-      if (!policy || typeof policy.allowsFeature !== 'function') return '確認不可';
-      try { return policy.allowsFeature(feature) ? '許可' : '禁止'; }
-      catch (_) { return '確認失敗'; }
     }
 
     function createPeer() {
       if (state.peer) return state.peer;
+      if (!state.stream) throw new Error('通話機器が準備されていません。');
       const peer = new RTCPeerConnection({
         iceServers: [
           { urls: 'stun:stun.l.google.com:19302' },
@@ -208,12 +199,13 @@
       };
       peer.onconnectionstatechange = () => {
         if (peer.connectionState === 'connected') {
-          setStatus('通話中');
+          state.connected = true;
+          setStatus('音声・ビデオ通話中');
           render();
-          send('connected');
+          send('media-connected', { mode: state.call.mode });
         } else if (peer.connectionState === 'failed') {
-          setStatus('ネットワーク経由で接続できませんでした。');
-          send('failed', { message: 'ネットワーク経由で接続できませんでした。' });
+          send('media-failed', { mode: state.call.mode });
+          finish('接続できませんでした。テキスト通話に戻ります。', false);
         } else if (peer.connectionState === 'disconnected') {
           setStatus('再接続しています…');
         }
@@ -226,7 +218,7 @@
       state.candidateTimer = setTimeout(() => {
         state.candidateTimer = 0;
         const candidates = state.localCandidates.splice(0, 20);
-        send('signal', { signal: { type: 'candidates', candidates: candidates } });
+        send('signal', { signal: { type: 'candidates', candidates: candidates, mode: state.call.mode } });
         if (state.localCandidates.length) scheduleCandidateSend();
       }, state.localCandidates.length >= 20 ? 0 : 120);
     }
@@ -245,15 +237,25 @@
       const peer = createPeer();
       const offer = await peer.createOffer();
       await peer.setLocalDescription(offer);
-      send('signal', { signal: { type: 'offer', description: peer.localDescription.sdp } });
+      send('signal', { signal: { type: 'offer', description: peer.localDescription.sdp, mode: state.call.mode } });
       state.localDescriptionSent = true;
       scheduleCandidateSend();
     }
 
     async function receiveSignal(signal) {
       if (!signal || state.ended) return;
+      if (signal.type === 'upgrade-accepted' && state.call.direction === 'request' && signal.mode === state.call.mode) {
+        state.waitingPeer = false;
+        await startOffer();
+        setStatus('音声・ビデオ通話を接続しています…');
+        return;
+      }
+      if (signal.type === 'upgrade-rejected' || signal.type === 'media-ended') {
+        finish(signal.type === 'upgrade-rejected' ? '相手が応答しませんでした。テキスト通話は継続中です。' : 'テキスト通話に戻りました。', false);
+        return;
+      }
       if (signal.type === 'end' || signal.type === 'reject') {
-        finish(signal.type === 'reject' ? '相手が通話を拒否しました' : '通話が終了しました', false);
+        finish('テキスト通話が終了しました。', false);
         return;
       }
       if (signal.type === 'candidates') {
@@ -274,7 +276,7 @@
         await flushRemoteCandidates();
         const answer = await peer.createAnswer();
         await peer.setLocalDescription(answer);
-        send('signal', { signal: { type: 'answer', description: peer.localDescription.sdp } });
+        send('signal', { signal: { type: 'answer', description: peer.localDescription.sdp, mode: state.call.mode } });
         state.localDescriptionSent = true;
         scheduleCandidateSend();
       } else if (signal.type === 'answer' && state.peer && !state.peer.remoteDescription) {
@@ -293,14 +295,14 @@
         if (message.type === 'init') {
           if (!message.call || typeof message.call.callId !== 'string'
             || !['audio', 'video'].includes(message.call.mode)
-            || !['incoming', 'outgoing'].includes(message.call.direction)) return;
+            || !['request', 'answer'].includes(message.call.direction)) return;
           state.call = message.call;
-          render();
+          document.getElementById('title').textContent = state.call.mode === 'video' ? 'ビデオ通話' : '音声通話';
+          document.getElementById('peer').textContent = state.call.peerName || '通話相手';
           primary.onclick = acquireMedia;
           secondary.onclick = () => {
             if (state.ended) window.close();
-            else if (state.call.direction === 'incoming' && !state.stream) send('reject');
-            else finish('通話を終了しました', true);
+            else finish('テキスト通話に戻りました。', true);
           };
           mute.onclick = () => {
             state.muted = !state.muted;
@@ -312,30 +314,29 @@
             state.stream.getVideoTracks().forEach(track => { track.enabled = !state.cameraOff; });
             camera.textContent = state.cameraOff ? 'カメラをオン' : 'カメラをオフ';
           };
-          setStatus(message.call.direction === 'incoming' ? '着信しています' : '通話を開始できます');
-        } else if (message.type === 'peer-accepted') {
-          await startOffer();
+          setStatus(state.call.direction === 'answer' ? '音声・ビデオ通話のリクエストです' : '音声・ビデオ通話を開始できます');
+          render();
         } else if (message.type === 'signal') {
           await receiveSignal(message.signal);
         } else if (message.type === 'shutdown') {
-          finish('通話画面を閉じました', false);
+          finish('テキスト通話に戻りました。', false);
         }
       } catch (error) {
         setStatus('通話の接続情報を処理できませんでした');
-        setNotice(error && error.message ? error.message : String(error));
-        send('failed', { message: error && error.message ? String(error.message).slice(0, 180) : 'CallError' });
+        notice.textContent = error && error.message ? error.message : String(error);
+        send('media-failed', { mode: state.call && state.call.mode, message: error && error.message ? String(error.message).slice(0, 180) : 'CallError' });
       }
     }
 
     if (!channel || !window.opener) {
-      setStatus('GASアプリから通話画面を開いてください');
+      setStatus('テキスト通話から開いてください');
       primary.disabled = true;
     } else {
       window.addEventListener('message', onParentMessage);
       send('ready');
     }
     window.addEventListener('pagehide', () => {
-      if (!state.ended && state.call) send('hangup');
+      if (!state.ended && state.call) send('media-hangup');
       cleanup();
     });
   })();
